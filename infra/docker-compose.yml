@@ -1,0 +1,14 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: walltilt-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: wall_tilt
+      POSTGRES_USER: walltilt
+      POSTGRES_PASSWORD: walltilt_pass
+      TZ: Europe/Zurich
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
