@@ -55,7 +55,7 @@ from urllib.parse import urlparse, parse_qs
 
 
 # ================== 在这里填写你在平台配置的 token ==================
-DMP_TOKEN = "######"
+DMP_TOKEN = ""
 
 
 # ================== OneNET 签名验证 ==================

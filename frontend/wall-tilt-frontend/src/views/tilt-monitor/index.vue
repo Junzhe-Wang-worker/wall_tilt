@@ -19,43 +19,21 @@
       <div class="layout">
         <!-- 左侧：X / Y 随时间散点图 -->
         <div class="left">
-          <n-card
-            title="X 位移随时间（中心为 0，散点）"
-            size="small"
-            class="panel"
-          >
+          <n-card title="X 位移随时间（中心为 0，散点）" size="small" class="panel">
             <canvas ref="xCanvas" width="600" height="260"></canvas>
           </n-card>
 
-          <n-card
-            title="Y 位移随时间（中心为 0，散点）"
-            size="small"
-            class="panel"
-          >
+          <n-card title="Y 位移随时间（中心为 0，散点）" size="small" class="panel">
             <canvas ref="yCanvas" width="600" height="260"></canvas>
           </n-card>
         </div>
 
         <!-- 右侧：128×128 网格 + 最近 20 个点 -->
         <div class="right">
-          <n-card
-            title="128 × 128 平面点图（最近 20 个点）"
-            size="small"
-            class="panel"
-          >
+          <n-card title="128 × 128 平面点图（最近 20 个点）" size="small" class="panel">
             <div class="grid-wrapper">
-              <canvas
-                ref="gridCanvas"
-                width="512"
-                height="512"
-                class="grid-layer"
-              ></canvas>
-              <canvas
-                ref="pointsCanvas"
-                width="512"
-                height="512"
-                class="points-layer"
-              ></canvas>
+              <canvas ref="gridCanvas" width="512" height="512" class="grid-layer"></canvas>
+              <canvas ref="pointsCanvas" width="512" height="512" class="points-layer"></canvas>
             </div>
           </n-card>
         </div>
@@ -98,12 +76,7 @@
         </n-space>
       </div>
 
-      <n-alert
-        v-if="errorMsg"
-        type="warning"
-        :show-icon="false"
-        style="margin: 10px 0"
-      >
+      <n-alert v-if="errorMsg" type="warning" :show-icon="false" style="margin: 10px 0">
         {{ errorMsg }}
       </n-alert>
 
@@ -122,17 +95,13 @@
               :row-props="rowProps"
               :max-height="520"
             />
-            <div v-if="!loadingList && listItems.length === 0" class="empty-tip">
-              暂无数据
-            </div>
+            <div v-if="!loadingList && listItems.length === 0" class="empty-tip">暂无数据</div>
           </n-spin>
         </n-card>
 
         <!-- 右侧详情 -->
         <n-card title="详情" size="small" class="viewer-right">
-          <div v-if="!selectedDetail" class="detail-tip">
-            选择左侧一条数据查看详情
-          </div>
+          <div v-if="!selectedDetail" class="detail-tip">选择左侧一条数据查看详情</div>
 
           <div v-else class="detail-box">
             <div class="detail-meta">
@@ -178,6 +147,19 @@ const pointsCanvas = ref<HTMLCanvasElement | null>(null)
 /** 定时器 id，用于轮询 /coords_data */
 let timer: number | null = null
 
+
+
+// ✅ CHANGED: 固定轮询 50ms，不再动态改轮询间隔
+const POLL_MS = 50
+
+// ✅ CHANGED: 你的公式里的常数 C，先给 30ms（你自己可调）
+const PLAY_CONST_MS = 30
+
+// ✅ CHANGED: 最近一次“后端->前端”的估计延迟（ms）
+let lastLagMs = 0
+
+
+
 /** ✅ 清空点图的“分界时间”：点击清空 -> since_ms */
 const clearSinceMs = ref<number | null>(null)
 
@@ -197,11 +179,120 @@ interface HistoryPoint {
   y: number
 }
 
+
+
+// ✅ CHANGED: 按你后端 chunk 版回包结构
+type AnimPoint = { x: number; y: number; t_ms: number }
+
 interface CoordsResp {
-  points: Point[]
+  ok: boolean
+  new_points: AnimPoint[]
   interval_ms: number
-  history: HistoryPoint[]
+  device_code: string
+  tz?: string
+  server_ts_ms?: number
 }
+
+
+
+// ====================== ✅ NEW: 本地缓存（代替 data.history / data.points） ======================
+
+// ✅ CHANGED: 前端自己维护 history（左边两张图）
+const localHistory: HistoryPoint[] = []
+
+// ✅ CHANGED: 前端自己维护 visible（右边最近 20 个点）
+const localVisible: Point[] = []
+const MAX_VISIBLE = 20
+const MAX_HISTORY = 5000
+
+// ✅ NEW: 播放缓冲区：轮询拿到的一批点，先存这里，然后播放器逐点吐出来
+const buf: AnimPoint[] = []
+
+
+
+// ====================== ✅ NEW: 播放器（逐点蹦出来） ======================
+
+let playTimer: number | null = null
+let playStepMs = 50
+let lastPlayAt = 0
+
+function updatePlayStep(interval_ms: number, lag_ms: number, n: number) {
+  const N = Math.max(1, n)
+  const raw = (N * interval_ms - lag_ms - PLAY_CONST_MS) / N
+  playStepMs = Math.max(5, raw)
+}
+
+function startPlayer() {
+  if (playTimer !== null) return
+  playTimer = window.setInterval(playTick, 5)
+}
+
+function stopPlayer() {
+  if (playTimer !== null) {
+    window.clearInterval(playTimer)
+    playTimer = null
+  }
+}
+
+function playTick() {
+  const now = performance.now()
+  if (now - lastPlayAt < playStepMs) return
+  lastPlayAt = now
+
+  const p = buf.shift()
+  if (!p) return
+
+  // 1) 更新本地 history
+  localHistory.push({ t_ms: p.t_ms, x: p.x, y: p.y })
+  while (localHistory.length > MAX_HISTORY) localHistory.shift()
+
+  // 2) 更新本地 visible（最近 20 个点）
+  localVisible.push({ x: p.x, y: p.y })
+  while (localVisible.length > MAX_VISIBLE) localVisible.shift()
+
+  // 3) 重画左边两张图（用你原来的函数，不动）
+  drawTimeChart(xCanvas.value, localHistory, 'x')
+  drawTimeChart(yCanvas.value, localHistory, 'y')
+
+  // 4) 重画右边点层（用本地 visible）
+  redrawRightPoints(localVisible)
+}
+
+
+
+// ✅ NEW: 右侧点层重绘（尽量不动你原来的 drawGrid）
+function redrawRightPoints(pts: Point[]) {
+  const pc = pointsCanvas.value
+  if (!pc) return
+  const ctx = pc.getContext('2d')
+  if (!ctx) return
+
+  const size = pc.width
+  const GRID_SIZE = 128
+  const scale = (size - 1) / (GRID_SIZE - 1)
+
+  ctx.clearRect(0, 0, pc.width, pc.height)
+  ctx.globalAlpha = 0.95
+
+  // 简单的“新旧渐变”：越靠后越红
+  const n = pts.length
+  pts.forEach((p, i) => {
+    const xPix = p.x * scale
+    const yPix = size - 1 - p.y * scale
+
+    const r = i === n - 1 ? 5 : 4
+    const color = i === n - 1 ? '#ff4d4f' : '#4f9cff'
+
+    ctx.beginPath()
+    ctx.arc(xPix, yPix, r, 0, Math.PI * 2)
+    ctx.fillStyle = color
+    ctx.fill()
+  })
+}
+
+
+
+// ====================== 原函数：drawGrid / drawAxes / drawTimeChart 全部不动 ======================
 
 /** 画右侧 128×128 网格（只画一次，后面只刷新点层） */
 function drawGrid() {
@@ -249,7 +340,6 @@ function drawGrid() {
   ctx.fillText('(63.5, 63.5)', W - 90, 18)
 }
 
-/** 画坐标轴 + 0 线（以中心为 0 的对称坐标） */
 function drawAxes(
   ctx: CanvasRenderingContext2D,
   W: number,
@@ -296,7 +386,6 @@ function drawAxes(
   ctx.fillText(coordKey.toUpperCase(), W - rightPad - 24, topPad + 10)
 }
 
-/** 左侧时间散点图（马里奥版） */
 function drawTimeChart(
   canvas: HTMLCanvasElement | null,
   history: HistoryPoint[],
@@ -390,36 +479,34 @@ function drawTimeChart(
   ctx.fillText(txt, leftPad + 5, topPad + 12)
 }
 
-/** ✅ 清空三张图（不影响数据库） */
+/** ✅ CHANGED: 清空时同时清本地缓存 + 播放缓冲 */
 async function clearCharts() {
-  // ✅ 1) 版本号+1：让“清空前发出的请求回包”全部失效
   clearEpoch.value += 1
-
-  // 2) 记录“清空时间点”，之后每次轮询都从这时刻开始取
   clearSinceMs.value = Date.now()
 
-  // 3) 立刻把三张画面清掉（用户点击就看到效果）
+  // ✅ 清空本地缓存
+  localHistory.length = 0
+  localVisible.length = 0
+  buf.length = 0
+
+  // ✅ 停止播放器
+  stopPlayer()
+
+  // 立刻清画面
   drawTimeChart(xCanvas.value, [], 'x')
   drawTimeChart(yCanvas.value, [], 'y')
+  redrawRightPoints([])
 
-  const pc = pointsCanvas.value
-  if (pc) {
-    const ctx = pc.getContext('2d')
-    if (ctx) ctx.clearRect(0, 0, pc.width, pc.height)
-  }
-
-  // ✅ 4)（可选但更彻底）通知后端清空“实时缓存/队列”（不动数据库）
   try {
-    await fetch(`${BACKEND_BASE}/realtime/clear`, { method: 'POST' })
+    await fetch(`${BACKEND_BASE}/coords_clear`, { method: 'GET' })
   } catch (e) {
-    console.error('POST /realtime/clear failed:', e)
+    console.error('GET /coords_clear failed:', e)
   }
 }
 
-/** 主轮询：从后端取一次数据，更新三张图，然后根据 interval_ms 再约下一次 */
+/** ✅ CHANGED: 固定 50ms 轮询，只负责“取一批点 -> 放 buf -> 更新 playStep -> 开播放器” */
 async function fetchAndDrawOnce() {
   try {
-    // ✅ 记录本次请求开始时的 epoch，用于防旧回包
     const epochAtStart = clearEpoch.value
 
     const since = clearSinceMs.value
@@ -429,53 +516,42 @@ async function fetchAndDrawOnce() {
 
     const resp = await fetch(url, { cache: 'no-store' })
     if (!resp.ok) {
-      timer = window.setTimeout(fetchAndDrawOnce, 1000)
+      timer = window.setTimeout(fetchAndDrawOnce, POLL_MS)
       return
     }
 
     const data = (await resp.json()) as CoordsResp
 
-    // ✅ 如果清空发生在请求发出之后：这就是旧回包，直接丢弃
+    // ✅ 清空前发出的旧回包直接丢掉
     if (epochAtStart !== clearEpoch.value) {
-      timer = window.setTimeout(fetchAndDrawOnce, 200)
+      timer = window.setTimeout(fetchAndDrawOnce, POLL_MS)
       return
     }
 
-    // 左边两个时间散点图
-    drawTimeChart(xCanvas.value, data.history || [], 'x')
-    drawTimeChart(yCanvas.value, data.history || [], 'y')
-
-    // 右边点图（只刷新点层）
-    const pc = pointsCanvas.value
-    if (pc) {
-      const ctx = pc.getContext('2d')
-      if (ctx) {
-        const size = pc.width
-        const GRID_SIZE = 128
-        const scale = (size - 1) / (GRID_SIZE - 1)
-
-        ctx.clearRect(0, 0, pc.width, pc.height)
-        ctx.globalAlpha = 0.95
-
-        ;(data.points || []).forEach((p) => {
-          const xPix = p.x * scale
-          const yPix = size - 1 - p.y * scale
-          const color = p.color || '#ff4d4f'
-          const r = p.size ?? 4
-
-          ctx.beginPath()
-          ctx.arc(xPix, yPix, r, 0, Math.PI * 2)
-          ctx.fillStyle = color
-          ctx.fill()
-        })
-      }
+    // ✅ 计算 lag：后端给 server_ts_ms 就用它
+    if (typeof data.server_ts_ms === 'number') {
+      lastLagMs = Math.max(0, Date.now() - data.server_ts_ms)
+    } else {
+      lastLagMs = 0
     }
 
-    const interval = data.interval_ms && data.interval_ms > 50 ? data.interval_ms : 200
-    timer = window.setTimeout(fetchAndDrawOnce, interval)
+    // ✅ 把这次轮询拿到的一批点放进 buf（等待播放器逐点吐）
+    if (data.new_points && data.new_points.length > 0) {
+      buf.push(...data.new_points)
+
+      // ✅ 用你的公式更新“每个点”的播放间隔
+     
+      updatePlayStep(data.interval_ms, lastLagMs, data.new_points.length)
+
+      // ✅ 启动播放器（如果没开）
+      startPlayer()
+    }
+
+    // ✅ 继续固定 50ms 轮询
+    timer = window.setTimeout(fetchAndDrawOnce, POLL_MS)
   } catch (e) {
     console.error('fetch /coords_data error', e)
-    timer = window.setTimeout(fetchAndDrawOnce, 1000)
+    timer = window.setTimeout(fetchAndDrawOnce, POLL_MS)
   }
 }
 
@@ -489,6 +565,7 @@ onBeforeUnmount(() => {
     window.clearTimeout(timer)
     timer = null
   }
+  stopPlayer()
 })
 
 /* ====================== 数据查看（tilt_batches） ====================== */
@@ -674,7 +751,7 @@ async function loadDetail(id: number) {
   errorMsg.value = ''
   selectedDetail.value = null
   try {
-    const url = `${BACKEND_BASE}/batches/${encodeURIComponent(id)}?_=${Date.now()}`
+    const url = `${BACKEND_BASE}/batches/${encodeURIComponent(id)}&_=${Date.now()}`
     const resp = await fetch(url, { cache: 'no-store' })
     if (!resp.ok) {
       errorMsg.value = `拉取详情失败：${resp.status} ${resp.statusText}`

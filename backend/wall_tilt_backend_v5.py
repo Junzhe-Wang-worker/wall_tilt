@@ -53,7 +53,7 @@ except Exception:  # pragma: no cover
 # ================== 基本配置 ==================
 
 # OneNET/DMP token（为空字符串则跳过验签）
-DMP_TOKEN: str = os.getenv("DMP_TOKEN", "######").strip()
+DMP_TOKEN: str = os.getenv("DMP_TOKEN", "").strip()
 
 # DB 配置
 DB_HOST = os.getenv("DB_HOST", "127.0.0.1")
@@ -63,7 +63,7 @@ DB_USER = os.getenv("DB_USER", "displacement_monitoring")
 
 # ✅ 你想“写到代码里面”：直接在这里填密码即可
 #    仍支持环境变量 DB_PASSWORD 覆盖（优先用环境变量）
-DB_PASSWORD = os.getenv("DB_PASSWORD", "######").strip()  # ← 改成你的真实密码
+DB_PASSWORD = os.getenv("DB_PASSWORD", "").strip()  # ← 改成你的真实密码
 
 # 前端 CORS（按需改）
 ALLOWED_ORIGINS: List[str] = [
@@ -470,6 +470,34 @@ class RealtimePointAnimator:
     多批点也不丢：pending_queue 采用队列（deque），不断追加。
     /coords_data 每次 step 只放出 1 个点 -> visible & history 都逐点增长。
     """
+    def pop_chunk(self, chunk: int = 20) -> Tuple[List[Dict[str, int]], int]:
+        """
+        ✅ 一次弹出 chunk 个“新点”（来自 pending_queue）
+        返回：new_points, interval_ms
+        new_points: [{x,y,t_ms}, ...]
+        """
+        chunk = max(1, int(chunk))
+
+        with self.lock:
+            n = min(chunk, len(self.pending_queue))
+            out = [self.pending_queue.popleft() for _ in range(n)]
+            interval = int(self.interval_ms)
+
+        # 统一字段 & 类型（防止 out 里混进别的键）
+        new_points = []
+        for p in out:
+            try:
+                new_points.append(
+                    {
+                        "x": int(p["x"]),
+                        "y": int(p["y"]),
+                        "t_ms": int(p.get("t_ms") or now_ms()),
+                    }
+                )
+            except Exception:
+                continue
+
+        return new_points, interval
 
     def __init__(self, max_points: int, max_history: int):
         self.max_points = max_points
@@ -676,12 +704,13 @@ def coords_clear_get(device_code: Optional[str] = Query(default=None)):
 @app.get("/coords_data")
 def coords_data(
     device_code: Optional[str] = Query(default=None),
+    chunk: int = Query(default=20, ge=1, le=500),
 ):
     """
-    ✅ 逐点动画输出：
-      - points：右侧点图（最多 20，颜色表示新旧）
-      - history：左侧时间图用（逐点增长）
-      - interval_ms：建议前端下一次轮询间隔
+    ✅ chunk 版：一次返回一批 new_points（用于前端缓存+逐点播放）
+      - new_points：本次新弹出的点（最多 chunk 个）
+      - interval_ms：建议前端“目标节拍”的参考
+      - server_ts_ms：后端生成本次响应的时刻（前端算传输延迟用）
     """
     try:
         dev = (device_code or "").strip()
@@ -691,29 +720,29 @@ def coords_data(
         if not dev:
             return {
                 "ok": True,
-                "points": [],
+                "new_points": [],
                 "interval_ms": DEFAULT_INTERVAL_MS,
-                "history": [],
                 "tz": TZ_NAME,
                 "device_code": "",
+                "server_ts_ms": now_ms(),
             }
 
         animator = get_animator(dev)
-        points, history, interval_ms = animator.step()
+        new_points, interval_ms = animator.pop_chunk(chunk)
 
         return {
             "ok": True,
-            "points": points,
-            "history": history,
-            "interval_ms": interval_ms,
+            "new_points": new_points,
+            "interval_ms": int(interval_ms),
             "tz": TZ_NAME,
             "device_code": dev,
+            "server_ts_ms": now_ms(),
         }
     except Exception as e:
         logger.exception("coords_data failed")
         return JSONResponse(
             status_code=200,
-            content={"ok": False, "points": [], "interval_ms": 1000, "history": [], "error": str(e)},
+            content={"ok": False, "new_points": [], "interval_ms": 1000, "error": str(e)},
         )
 
 
